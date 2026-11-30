@@ -1,5 +1,8 @@
 package com.e2eq.framework.api.agent;
 
+import com.e2eq.framework.api.agent.hook.AgentToolCall;
+import com.e2eq.framework.api.agent.hook.AgentToolHook;
+import com.e2eq.framework.api.agent.hook.ToolAccess;
 import com.e2eq.framework.api.query.QueryGatewayResource;
 import com.e2eq.framework.model.securityrules.PrincipalContext;
 import com.e2eq.framework.model.securityrules.ResourceContext;
@@ -7,11 +10,13 @@ import com.e2eq.framework.model.securityrules.SecurityContext;
 import com.e2eq.framework.rest.filters.SecurityFilter;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.enterprise.context.ApplicationScoped;
+import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.core.Response;
 
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * Executes gateway tools by name with the given arguments. Delegates to QueryGatewayResource.
@@ -32,6 +37,10 @@ public class AgentExecuteHandler {
 
     @Inject
     SecurityFilter securityFilter;
+
+    /** Optional hooks that run around every tool call. None are registered by default. */
+    @Inject
+    Instance<AgentToolHook> hooks;
 
     /** Tool name to the gateway action the REST endpoint for that tool is authorized under. */
     private static final Map<String, String> TOOL_ACTIONS = Map.ofEntries(
@@ -99,7 +108,7 @@ public class AgentExecuteHandler {
                 SecurityContext.pushResourceContext(gatewayResource);
                 pushedResource = true;
             }
-            return dispatch(tool, arguments);
+            return runWithHooks(tool, arguments);
         } catch (WebApplicationException e) {
             int status = e.getResponse() != null ? e.getResponse().getStatus() : 500;
             return Response.status(status)
@@ -116,6 +125,25 @@ public class AgentExecuteHandler {
                 com.e2eq.framework.security.runtime.RuleContext.clearRequestCache();
             }
         }
+    }
+
+    /** Runs the tool between the registered hooks. With no hooks this is just the tool call. */
+    private Response runWithHooks(String tool, Map<String, Object> arguments) {
+        AgentToolCall call = new AgentToolCall(tool, ToolAccess.of(tool),
+                SecurityContext.getPrincipalContext().orElse(null), arguments);
+        for (AgentToolHook hook : hooks) {
+            Optional<String> refusal = hook.before(call);
+            if (refusal.isPresent()) {
+                return Response.status(Response.Status.FORBIDDEN)
+                        .entity(Map.of("error", "NotAllowedForAgent", "message", refusal.get()))
+                        .build();
+            }
+        }
+        Response response = dispatch(tool, arguments);
+        for (AgentToolHook hook : hooks) {
+            hook.after(call, response);
+        }
+        return response;
     }
 
     private Response dispatch(String tool, Map<String, Object> arguments) {
