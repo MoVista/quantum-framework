@@ -564,7 +564,13 @@ public class SecurityResource {
             if (credential.getDomainContext() != null && credential.getDomainContext().getDefaultRealm() != null) {
                 response.putIfAbsent("defaultRealm", credential.getDomainContext().getDefaultRealm());
             }
+            // Callers rely on /me carrying the credential's roles, and a UserProfile has none of its own.
+            if (credential.getRoles() != null) {
+                response.putIfAbsent("roles", Arrays.asList(credential.getRoles()));
+            }
         }
+        // Always present, even with no credential to take roles from, so callers never have to guess.
+        response.putIfAbsent("roles", List.of());
         if (!response.containsKey("sub") && principalName != null && !principalName.isBlank()) {
             response.put("sub", principalName);
         }
