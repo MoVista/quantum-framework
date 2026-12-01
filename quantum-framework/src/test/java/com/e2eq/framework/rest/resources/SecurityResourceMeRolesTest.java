@@ -11,6 +11,7 @@ import com.e2eq.framework.model.security.Realm;
 import com.e2eq.framework.model.security.UserProfile;
 import com.e2eq.framework.model.securityrules.PrincipalContext;
 import com.e2eq.framework.model.securityrules.SecurityContext;
+import com.e2eq.framework.security.IdentityAssembler;
 import com.e2eq.framework.util.EnvConfigUtils;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.quarkus.security.runtime.QuarkusPrincipal;
@@ -188,6 +189,48 @@ public class SecurityResourceMeRolesTest {
         assertEquals(List.of("idp-only"), roles(body));
     }
 
+    @Test
+    public void canonicalIdentityWithSystemRealmProfileFindsCredentialByIdpSubject() throws Exception {
+        StubCredentialRepo credentials = new StubCredentialRepo();
+        credentials.put(credential(CREDENTIAL_ROLES));
+        StubUserProfileRepo profiles = new StubUserProfileRepo();
+        profiles.putBySubject(SYSTEM_REALM, profile("System"));
+
+        Map<String, Object> body = callMeAs(credentials, profiles, Set.of(), USER_ID, SUBJECT);
+
+        assertEquals("System", body.get("fname"));
+        assertEquals(List.of(CREDENTIAL_ROLES), roles(body));
+        assertEquals(TENANT_REALM, body.get("defaultRealm"), "the credential must be found, so its realm is added");
+        assertEquals(SUBJECT, body.get("sub"));
+    }
+
+    @Test
+    public void canonicalIdentityWithTenantRealmProfileFindsCredentialByIdpSubject() throws Exception {
+        StubCredentialRepo credentials = new StubCredentialRepo();
+        credentials.put(credential(CREDENTIAL_ROLES));
+        StubUserProfileRepo profiles = new StubUserProfileRepo();
+        profiles.putByUserId(TENANT_REALM, profile("Tenant"));
+
+        Map<String, Object> body = callMeAs(credentials, profiles, Set.of(), USER_ID, SUBJECT);
+
+        assertEquals("Tenant", body.get("fname"), "the tenant profile is reached through the credential");
+        assertEquals(List.of(CREDENTIAL_ROLES), roles(body));
+    }
+
+    @Test
+    public void userIdPrincipalWithoutIdpSubjectFindsCredentialByUserId() throws Exception {
+        StubCredentialRepo credentials = new StubCredentialRepo();
+        credentials.put(credential(CREDENTIAL_ROLES));
+        StubUserProfileRepo profiles = new StubUserProfileRepo();
+        profiles.putByUserId(SYSTEM_REALM, profile("System"));
+
+        Map<String, Object> body = callMeAs(credentials, profiles, Set.of(), USER_ID, null);
+
+        assertEquals("System", body.get("fname"));
+        assertEquals(List.of(CREDENTIAL_ROLES), roles(body));
+        assertEquals(TENANT_REALM, body.get("defaultRealm"));
+    }
+
     private static void setPrincipalRoles(String[] roles) {
         SecurityContext.setPrincipalContext(new PrincipalContext.Builder()
                 .withUserId(USER_ID)
@@ -209,24 +252,34 @@ public class SecurityResourceMeRolesTest {
         return callMe(credentials, profiles, Set.of());
     }
 
-    @SuppressWarnings("unchecked")
     private static Map<String, Object> callMe(StubCredentialRepo credentials, StubUserProfileRepo profiles,
                                               Set<String> identityRoles) throws Exception {
+        return callMeAs(credentials, profiles, identityRoles, SUBJECT, null);
+    }
+
+    /** {@code idpSubject} non-null builds a canonical identity: principal is the userId, the subject is in idp-sub. */
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> callMeAs(StubCredentialRepo credentials, StubUserProfileRepo profiles,
+                                                Set<String> identityRoles, String principalName, String idpSubject)
+            throws Exception {
         SecurityResource resource = new SecurityResource();
         EnvConfigUtils env = new EnvConfigUtils();
         env.setSystemRealm(SYSTEM_REALM);
 
-        setField(resource, "securityIdentity", QuarkusSecurityIdentity.builder()
-                .setPrincipal(new QuarkusPrincipal(SUBJECT))
-                .addRoles(identityRoles)
-                .build());
+        QuarkusSecurityIdentity.Builder identity = QuarkusSecurityIdentity.builder()
+                .setPrincipal(new QuarkusPrincipal(principalName))
+                .addRoles(identityRoles);
+        if (idpSubject != null) {
+            identity.addAttribute(IdentityAssembler.ATTR_IDP_SUBJECT, idpSubject);
+        }
+        setField(resource, "securityIdentity", identity.build());
         setField(resource, "credentialRepo", credentials);
         setField(resource, "userProfileRepo", profiles);
         setField(resource, "realmRepo", new StubRealmRepo());
         setField(resource, "objectMapper", new ObjectMapper());
         setField(resource, "envConfigUtils", env);
 
-        Response response = resource.me(jaxRsContext(SUBJECT));
+        Response response = resource.me(jaxRsContext(principalName));
         assertEquals(Response.Status.OK.getStatusCode(), response.getStatus(), String.valueOf(response.getEntity()));
         return (Map<String, Object>) response.getEntity();
     }

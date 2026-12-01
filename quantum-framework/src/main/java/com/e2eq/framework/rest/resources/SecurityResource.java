@@ -17,6 +17,7 @@ import com.e2eq.framework.model.persistent.morphia.ApplicationRegistrationReques
 import com.e2eq.framework.model.persistent.morphia.CredentialRepo;
 import com.e2eq.framework.model.persistent.morphia.UserProfileRepo;
 import com.e2eq.framework.util.SecurityUtils;
+import com.e2eq.framework.security.IdentityAssembler;
 import com.e2eq.framework.rest.responses.RestSecurityError;
 
 import com.e2eq.framework.util.EnvConfigUtils;
@@ -229,8 +230,11 @@ public class SecurityResource {
 
             String principalName = securityIdentity.getPrincipal().getName();
             String systemRealm = envConfigUtils.getSystemRealm();
-            Optional<CredentialUserIdPassword> credentialOp = findCredential(principalName, null);
-            Optional<UserProfile> userProfileOp = userProfileRepo.getBySubject(systemRealm, principalName);
+            // A canonical identity (IdentityAssembler) names the user by userId and carries the IdP subject in
+            // idp-sub; a legacy one names the subject. Look up by subject, then by the principal as a userId.
+            String subject = idpSubject(securityIdentity).orElse(principalName);
+            Optional<CredentialUserIdPassword> credentialOp = findCredential(subject, principalName);
+            Optional<UserProfile> userProfileOp = userProfileRepo.getBySubject(systemRealm, subject);
             if (userProfileOp.isEmpty()) {
                 userProfileOp = userProfileRepo.getByUserIdWithIgnoreRules(systemRealm, principalName);
             }
@@ -247,16 +251,16 @@ public class SecurityResource {
                         Optional<UserProfile> tenantProfile = userProfileRepo.getByUserIdWithIgnoreRules(defaultRealm, cred.get().getUserId());
                         if (tenantProfile.isPresent()) {
                             userProfileRepo.fillUIActions(tenantProfile.get());
-                            return Response.ok(withAccessibleRealms(tenantProfile.get(), cred.get(), principalName)).build();
+                            return Response.ok(withAccessibleRealms(tenantProfile.get(), cred.get(), subject)).build();
                         }
                     }
-                    return Response.ok(withAccessibleRealms(cred.get(), cred.get(), principalName)).build();
+                    return Response.ok(withAccessibleRealms(cred.get(), cred.get(), subject)).build();
                 }
             }
 
             Response response;
             if (userProfileOp.isPresent()) {
-                response = Response.ok(withAccessibleRealms(userProfileOp.get(), credentialOp.orElse(null), principalName)).build();
+                response = Response.ok(withAccessibleRealms(userProfileOp.get(), credentialOp.orElse(null), subject)).build();
                 return response;
             } else {
                 RestError error = RestError.builder()
@@ -525,6 +529,11 @@ public class SecurityResource {
         }
         response.put("userId", targetUserId);
         return Response.ok(response).build();
+    }
+
+    private static Optional<String> idpSubject(SecurityIdentity identity) {
+        Object value = identity.getAttribute(IdentityAssembler.ATTR_IDP_SUBJECT);
+        return value == null ? Optional.empty() : Optional.of(value.toString()).filter(v -> !v.isBlank());
     }
 
     private Optional<CredentialUserIdPassword> findCredential(String subject, String userId) {
