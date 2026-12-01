@@ -723,6 +723,7 @@ public class QueryGatewayResource {
         }
 
         Class<? extends UnversionedBaseModel> root = resolveRoot(req.rootType);
+        CSVImportHelper.requireSessionImportSupported(root);
         // Analysis stages rows and looks up existing records; either write permission allows it.
         // Commit then checks create and update separately against what the session holds.
         Access access = authorize(root, req.realm, ACTION_CREATE, ACTION_UPDATE);
@@ -884,6 +885,8 @@ public class QueryGatewayResource {
         }
 
         Class<? extends UnversionedBaseModel> root = resolveRoot(req.rootType);
+        // Before the session lookup, so a credential commit is refused the same way whether or not the session exists.
+        CSVImportHelper.requireSessionImportSupported(root);
         @SuppressWarnings("unchecked")
         BaseMorphiaRepo<UnversionedBaseModel> repo = resolveRepo((Class<UnversionedBaseModel>) root);
         PrincipalContext principal = effectivePrincipal(req.realm);
