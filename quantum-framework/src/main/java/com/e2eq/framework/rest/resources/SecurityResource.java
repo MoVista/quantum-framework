@@ -17,6 +17,7 @@ import com.e2eq.framework.model.persistent.morphia.ApplicationRegistrationReques
 import com.e2eq.framework.model.persistent.morphia.CredentialRepo;
 import com.e2eq.framework.model.persistent.morphia.UserProfileRepo;
 import com.e2eq.framework.util.SecurityUtils;
+import com.e2eq.framework.security.IdentityAssembler;
 import com.e2eq.framework.rest.responses.RestSecurityError;
 
 import com.e2eq.framework.util.EnvConfigUtils;
@@ -229,8 +230,11 @@ public class SecurityResource {
 
             String principalName = securityIdentity.getPrincipal().getName();
             String systemRealm = envConfigUtils.getSystemRealm();
-            Optional<CredentialUserIdPassword> credentialOp = findCredential(principalName, null);
-            Optional<UserProfile> userProfileOp = userProfileRepo.getBySubject(systemRealm, principalName);
+            // A canonical identity (IdentityAssembler) names the user by userId and carries the IdP subject in
+            // idp-sub; a legacy one names the subject. Look up by subject, then by the principal as a userId.
+            String subject = idpSubject(securityIdentity).orElse(principalName);
+            Optional<CredentialUserIdPassword> credentialOp = findCredential(subject, principalName);
+            Optional<UserProfile> userProfileOp = userProfileRepo.getBySubject(systemRealm, subject);
             if (userProfileOp.isEmpty()) {
                 userProfileOp = userProfileRepo.getByUserIdWithIgnoreRules(systemRealm, principalName);
             }
@@ -247,16 +251,16 @@ public class SecurityResource {
                         Optional<UserProfile> tenantProfile = userProfileRepo.getByUserIdWithIgnoreRules(defaultRealm, cred.get().getUserId());
                         if (tenantProfile.isPresent()) {
                             userProfileRepo.fillUIActions(tenantProfile.get());
-                            return Response.ok(withAccessibleRealms(tenantProfile.get(), cred.get(), principalName)).build();
+                            return Response.ok(withAccessibleRealms(tenantProfile.get(), cred.get(), subject)).build();
                         }
                     }
-                    return Response.ok(withAccessibleRealms(cred.get(), cred.get(), principalName)).build();
+                    return Response.ok(withAccessibleRealms(cred.get(), cred.get(), subject)).build();
                 }
             }
 
             Response response;
             if (userProfileOp.isPresent()) {
-                response = Response.ok(withAccessibleRealms(userProfileOp.get(), credentialOp.orElse(null), principalName)).build();
+                response = Response.ok(withAccessibleRealms(userProfileOp.get(), credentialOp.orElse(null), subject)).build();
                 return response;
             } else {
                 RestError error = RestError.builder()
@@ -519,10 +523,17 @@ public class SecurityResource {
         // Effective roles (credential + groups) from the impersonated PrincipalContext — not
         // credential.roles alone, and not the operator JWT.
         if (pc.getRoles() != null) {
-            response.put("roles", Arrays.asList(pc.getRoles()));
+            response.put("roles", Arrays.stream(pc.getRoles())
+                    .filter(role -> role != null && !role.isBlank())
+                    .distinct().toList());
         }
         response.put("userId", targetUserId);
         return Response.ok(response).build();
+    }
+
+    private static Optional<String> idpSubject(SecurityIdentity identity) {
+        Object value = identity.getAttribute(IdentityAssembler.ATTR_IDP_SUBJECT);
+        return value == null ? Optional.empty() : Optional.of(value.toString()).filter(v -> !v.isBlank());
     }
 
     private Optional<CredentialUserIdPassword> findCredential(String subject, String userId) {
@@ -565,6 +576,22 @@ public class SecurityResource {
                 response.putIfAbsent("defaultRealm", credential.getDomainContext().getDefaultRealm());
             }
         }
+        // Use the resolved request roles (token + local groups), then include direct credential grants.
+        // Fall back to SecurityIdentity when no framework PrincipalContext has been established.
+        Set<String> roles = new LinkedHashSet<>();
+        var principalContext = com.e2eq.framework.model.securityrules.SecurityContext.getPrincipalContext();
+        if (principalContext.isPresent()) {
+            if (principalContext.get().getRoles() != null) {
+                roles.addAll(Arrays.asList(principalContext.get().getRoles()));
+            }
+        } else if (securityIdentity != null) {
+            roles.addAll(securityIdentity.getRoles());
+        }
+        if (credential != null && credential.getRoles() != null) {
+            roles.addAll(Arrays.asList(credential.getRoles()));
+        }
+        roles.removeIf(role -> role == null || role.isBlank());
+        response.put("roles", new ArrayList<>(roles));
         if (!response.containsKey("sub") && principalName != null && !principalName.isBlank()) {
             response.put("sub", principalName);
         }

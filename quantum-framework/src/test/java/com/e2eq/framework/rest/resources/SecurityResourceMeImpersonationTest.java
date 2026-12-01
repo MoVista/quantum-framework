@@ -14,6 +14,8 @@ import com.e2eq.framework.model.securityrules.SecurityContext;
 import com.e2eq.framework.rest.models.RestError;
 import com.e2eq.framework.util.EnvConfigUtils;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.quarkus.security.runtime.QuarkusPrincipal;
+import io.quarkus.security.runtime.QuarkusSecurityIdentity;
 import jakarta.ws.rs.core.Response;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -107,7 +109,11 @@ public class SecurityResourceMeImpersonationTest {
         profiles.putByUserId(SYSTEM_REALM, TARGET_USER, systemProfile);
 
         SecurityResource resource = newResource(credentials, profiles);
-        setImpersonatedPrincipal(TARGET_USER, TENANT_REALM, new String[]{"pcOnlyRole", "user"});
+        setField(resource, "securityIdentity", QuarkusSecurityIdentity.builder()
+                .setPrincipal(new QuarkusPrincipal("operator-subject"))
+                .addRole("operator-only")
+                .build());
+        setImpersonatedPrincipal(TARGET_USER, TENANT_REALM, new String[]{"pcOnlyRole", "user", "user"});
 
         Response response = resource.me(jaxRsContext("operator-subject"));
 
@@ -122,6 +128,7 @@ public class SecurityResourceMeImpersonationTest {
         @SuppressWarnings("unchecked")
         List<String> roles = (List<String>) body.get("roles");
         assertNotNull(roles, "/me must include PrincipalContext effective roles");
+        assertEquals(List.of("pcOnlyRole", "user"), roles, "effective roles must be distinct and exclude operator roles");
         assertTrue(roles.contains("pcOnlyRole"),
                 "roles must include a PrincipalContext-only role, not just credential.roles: " + roles);
         assertFalse(roles.contains("credRole"),

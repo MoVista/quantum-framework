@@ -93,7 +93,8 @@ public class CSVImportHelper {
     private volatile ImportRecordMerger recordMerger;
     private volatile ImportRecordStateCodec recordStateCodec;
 
-    private static void requireSessionImportSupported(Class<?> type) {
+    /** Rejects session (analyze then commit) imports for credentials, which must use the direct CSV import. */
+    public static void requireSessionImportSupported(Class<?> type) {
         if (com.e2eq.framework.model.security.CredentialUserIdPassword.class.isAssignableFrom(type)) {
             throw new jakarta.ws.rs.BadRequestException(CREDENTIAL_DIRECT_IMPORT_REQUIRED);
         }
