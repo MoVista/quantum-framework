@@ -1,5 +1,6 @@
 package com.e2eq.framework.rest.resources;
 
+import com.e2eq.framework.model.persistent.base.DataDomain;
 import com.e2eq.framework.model.persistent.base.EntityReference;
 import com.e2eq.framework.model.persistent.morphia.CredentialRepo;
 import com.e2eq.framework.model.persistent.morphia.RealmRepo;
@@ -8,6 +9,7 @@ import com.e2eq.framework.model.security.CredentialUserIdPassword;
 import com.e2eq.framework.model.security.DomainContext;
 import com.e2eq.framework.model.security.Realm;
 import com.e2eq.framework.model.security.UserProfile;
+import com.e2eq.framework.model.securityrules.PrincipalContext;
 import com.e2eq.framework.model.securityrules.SecurityContext;
 import com.e2eq.framework.util.EnvConfigUtils;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -16,6 +18,8 @@ import io.quarkus.security.runtime.QuarkusSecurityIdentity;
 import jakarta.ws.rs.core.Response;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.lang.reflect.Field;
 import java.security.Principal;
@@ -24,11 +28,12 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * Container-free unit tests: GET /security/me returns the credential's roles whichever record it answers with.
+ * Container-free unit tests: GET /security/me combines principal and credential roles whichever record it answers with.
  * A UserProfile has no roles of its own, so before MOV-14083 a user with a profile got a /me without roles.
  */
 public class SecurityResourceMeRolesTest {
@@ -116,20 +121,104 @@ public class SecurityResourceMeRolesTest {
         assertEquals(List.of(), roles(body));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"credential", "tenantProfile", "systemProfile"})
+    public void combinesPrincipalAndCredentialRolesWithoutDuplicates(String recordType) throws Exception {
+        StubCredentialRepo credentials = new StubCredentialRepo();
+        credentials.put(credential(new String[]{"user", "portal-associate", "project-manager", "project-manager"}));
+        StubUserProfileRepo profiles = new StubUserProfileRepo();
+        if (recordType.equals("tenantProfile")) {
+            profiles.putByUserId(TENANT_REALM, profile("Tenant"));
+        } else if (recordType.equals("systemProfile")) {
+            profiles.putBySubject(SYSTEM_REALM, profile("System"));
+        }
+        setPrincipalRoles(new String[]{"user", "idp-only", "group-only", "group-only"});
+
+        Map<String, Object> body = callMe(credentials, profiles, Set.of("user", "idp-only"));
+
+        assertEquals(List.of("user", "idp-only", "group-only", "portal-associate", "project-manager"), roles(body));
+        String expectedName = switch (recordType) {
+            case "tenantProfile" -> "Tenant";
+            case "systemProfile" -> "System";
+            default -> null;
+        };
+        assertEquals(expectedName, body.get("fname"));
+    }
+
+    @Test
+    public void fallsBackToSecurityIdentityRolesWithoutPrincipalContext() throws Exception {
+        StubCredentialRepo credentials = new StubCredentialRepo();
+        credentials.put(credential(CREDENTIAL_ROLES));
+
+        Map<String, Object> body = callMe(credentials, new StubUserProfileRepo(), Set.of("user", "idp-only"));
+
+        assertEquals(Set.of("user", "idp-only", "portal-associate", "project-manager"), Set.copyOf(roles(body)));
+        assertEquals(4, roles(body).size(), "overlapping roles must be returned only once");
+    }
+
+    @Test
+    public void profileWithoutCredentialStillReturnsPrincipalRoles() throws Exception {
+        StubUserProfileRepo profiles = new StubUserProfileRepo();
+        profiles.putBySubject(SYSTEM_REALM, profile("System"));
+        setPrincipalRoles(new String[]{"user", "idp-only", "group-only"});
+
+        Map<String, Object> body = callMe(new StubCredentialRepo(), profiles);
+
+        assertEquals(List.of("user", "idp-only", "group-only"), roles(body));
+    }
+
+    @Test
+    public void ignoresBlankRolesAndUsesResolvedPrincipalInsteadOfRawIdentity() throws Exception {
+        StubCredentialRepo credentials = new StubCredentialRepo();
+        credentials.put(credential(new String[]{"credential-only", "user", null, "", " "}));
+        setPrincipalRoles(new String[]{"user", "group-only", null, "", " "});
+
+        Map<String, Object> body = callMe(credentials, new StubUserProfileRepo(), Set.of("unresolved-role"));
+
+        assertEquals(List.of("user", "group-only", "credential-only"), roles(body));
+    }
+
+    @Test
+    public void credentialWithoutRolesStillReturnsIdentityRoles() throws Exception {
+        StubCredentialRepo credentials = new StubCredentialRepo();
+        credentials.put(credential(null));
+
+        Map<String, Object> body = callMe(credentials, new StubUserProfileRepo(), Set.of("idp-only"));
+
+        assertEquals(List.of("idp-only"), roles(body));
+    }
+
+    private static void setPrincipalRoles(String[] roles) {
+        SecurityContext.setPrincipalContext(new PrincipalContext.Builder()
+                .withUserId(USER_ID)
+                .withDefaultRealm(TENANT_REALM)
+                .withDataDomain(DataDomain.builder()
+                        .orgRefName("org1")
+                        .accountNum("acct1")
+                        .tenantId("t1")
+                        .dataSegment(0)
+                        .ownerId(USER_ID)
+                        .build())
+                .withRoles(roles)
+                .withScope("AUTHENTICATED")
+                .build());
+    }
+
     private static Map<String, Object> callMe(StubCredentialRepo credentials, StubUserProfileRepo profiles)
             throws Exception {
-        return callMe(credentials, profiles, SUBJECT);
+        return callMe(credentials, profiles, Set.of());
     }
 
     @SuppressWarnings("unchecked")
     private static Map<String, Object> callMe(StubCredentialRepo credentials, StubUserProfileRepo profiles,
-                                              String principalName) throws Exception {
+                                              Set<String> identityRoles) throws Exception {
         SecurityResource resource = new SecurityResource();
         EnvConfigUtils env = new EnvConfigUtils();
         env.setSystemRealm(SYSTEM_REALM);
 
         setField(resource, "securityIdentity", QuarkusSecurityIdentity.builder()
-                .setPrincipal(new QuarkusPrincipal(principalName))
+                .setPrincipal(new QuarkusPrincipal(SUBJECT))
+                .addRoles(identityRoles)
                 .build());
         setField(resource, "credentialRepo", credentials);
         setField(resource, "userProfileRepo", profiles);
@@ -137,7 +226,7 @@ public class SecurityResourceMeRolesTest {
         setField(resource, "objectMapper", new ObjectMapper());
         setField(resource, "envConfigUtils", env);
 
-        Response response = resource.me(jaxRsContext(principalName));
+        Response response = resource.me(jaxRsContext(SUBJECT));
         assertEquals(Response.Status.OK.getStatusCode(), response.getStatus(), String.valueOf(response.getEntity()));
         return (Map<String, Object>) response.getEntity();
     }

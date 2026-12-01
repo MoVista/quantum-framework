@@ -519,7 +519,9 @@ public class SecurityResource {
         // Effective roles (credential + groups) from the impersonated PrincipalContext — not
         // credential.roles alone, and not the operator JWT.
         if (pc.getRoles() != null) {
-            response.put("roles", Arrays.asList(pc.getRoles()));
+            response.put("roles", Arrays.stream(pc.getRoles())
+                    .filter(role -> role != null && !role.isBlank())
+                    .distinct().toList());
         }
         response.put("userId", targetUserId);
         return Response.ok(response).build();
@@ -564,13 +566,23 @@ public class SecurityResource {
             if (credential.getDomainContext() != null && credential.getDomainContext().getDefaultRealm() != null) {
                 response.putIfAbsent("defaultRealm", credential.getDomainContext().getDefaultRealm());
             }
-            // Callers rely on /me carrying the credential's roles, and a UserProfile has none of its own.
-            if (credential.getRoles() != null) {
-                response.putIfAbsent("roles", Arrays.asList(credential.getRoles()));
-            }
         }
-        // Always present, even with no credential to take roles from, so callers never have to guess.
-        response.putIfAbsent("roles", List.of());
+        // Use the resolved request roles (token + local groups), then include direct credential grants.
+        // Fall back to SecurityIdentity when no framework PrincipalContext has been established.
+        Set<String> roles = new LinkedHashSet<>();
+        var principalContext = com.e2eq.framework.model.securityrules.SecurityContext.getPrincipalContext();
+        if (principalContext.isPresent()) {
+            if (principalContext.get().getRoles() != null) {
+                roles.addAll(Arrays.asList(principalContext.get().getRoles()));
+            }
+        } else if (securityIdentity != null) {
+            roles.addAll(securityIdentity.getRoles());
+        }
+        if (credential != null && credential.getRoles() != null) {
+            roles.addAll(Arrays.asList(credential.getRoles()));
+        }
+        roles.removeIf(role -> role == null || role.isBlank());
+        response.put("roles", new ArrayList<>(roles));
         if (!response.containsKey("sub") && principalName != null && !principalName.isBlank()) {
             response.put("sub", principalName);
         }
