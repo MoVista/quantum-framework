@@ -1,7 +1,7 @@
 package com.e2eq.framework.api.agent;
 
 import com.e2eq.framework.api.agent.hook.AgentToolCall;
-import com.e2eq.framework.api.agent.hook.AgentToolHook;
+import com.e2eq.framework.api.agent.hook.AgentToolHooks;
 import com.e2eq.framework.api.agent.hook.ToolAccess;
 import com.e2eq.framework.api.query.QueryGatewayResource;
 import com.e2eq.framework.model.securityrules.PrincipalContext;
@@ -10,13 +10,11 @@ import com.e2eq.framework.model.securityrules.SecurityContext;
 import com.e2eq.framework.rest.filters.SecurityFilter;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.enterprise.context.ApplicationScoped;
-import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.core.Response;
 
 import java.util.Map;
-import java.util.Optional;
 
 /**
  * Executes gateway tools by name with the given arguments. Delegates to QueryGatewayResource.
@@ -38,24 +36,31 @@ public class AgentExecuteHandler {
     @Inject
     SecurityFilter securityFilter;
 
-    /** Optional hooks that run around every tool call. None are registered by default. */
+    /** Runs every call between the registered hooks. With no hooks registered it just runs the call. */
     @Inject
-    Instance<AgentToolHook> hooks;
+    AgentToolHooks toolHooks;
 
-    /** Tool name to the gateway action the REST endpoint for that tool is authorized under. */
-    private static final Map<String, String> TOOL_ACTIONS = Map.ofEntries(
-            Map.entry("query_rootTypes", "listRootTypes"),
-            Map.entry("query_plan", "plan"),
-            Map.entry("query_find", "find"),
-            Map.entry("query_count", "count"),
-            Map.entry("query_save", "save"),
-            Map.entry("query_delete", "delete"),
-            Map.entry("query_deleteMany", "deleteMany"),
-            Map.entry("query_import_analyze", "importAnalyze"),
-            Map.entry("query_import_rows", "importRows"),
-            Map.entry("query_import_commit", "importCommit"),
-            Map.entry("query_import_cancel", "importCancel"),
-            Map.entry("query_export", "export"));
+    /**
+     * A tool's permission action (the gateway action the REST endpoint for that tool is authorized
+     * under) and what it does to data.
+     */
+    record ToolSpec(String action, ToolAccess access) {
+    }
+
+    /** Every tool this handler runs: the one list of tool names, permission actions and labels. */
+    static final Map<String, ToolSpec> TOOLS = Map.ofEntries(
+            Map.entry("query_rootTypes", new ToolSpec("listRootTypes", ToolAccess.READ)),
+            Map.entry("query_plan", new ToolSpec("plan", ToolAccess.READ)),
+            Map.entry("query_find", new ToolSpec("find", ToolAccess.READ)),
+            Map.entry("query_count", new ToolSpec("count", ToolAccess.READ)),
+            Map.entry("query_save", new ToolSpec("save", ToolAccess.WRITE)),
+            Map.entry("query_delete", new ToolSpec("delete", ToolAccess.WRITE)),
+            Map.entry("query_deleteMany", new ToolSpec("deleteMany", ToolAccess.BULK)),
+            Map.entry("query_import_analyze", new ToolSpec("importAnalyze", ToolAccess.BULK)),
+            Map.entry("query_import_rows", new ToolSpec("importRows", ToolAccess.BULK)),
+            Map.entry("query_import_commit", new ToolSpec("importCommit", ToolAccess.BULK)),
+            Map.entry("query_import_cancel", new ToolSpec("importCancel", ToolAccess.BULK)),
+            Map.entry("query_export", new ToolSpec("export", ToolAccess.BULK)));
 
     /**
      * Executes a gateway tool by name.
@@ -70,13 +75,13 @@ public class AgentExecuteHandler {
                     .entity(Map.of("error", "ToolRequired", "message", "tool is required"))
                     .build();
         }
-        arguments = arguments != null ? arguments : Map.of();
+        Map<String, Object> args = arguments != null ? arguments : Map.of();
 
         // Callers reach this without the gateway's own REST pre-authorization: MCP tool calls never
         // pass through the SecurityFilter, and /api/agent/execute is @Authenticated, which skips it.
-        // Establish the caller's security context if needed and apply the same check here.
+        // Establish the caller's security context if needed; the permission check runs inside the
+        // hooks (see authorizeAndDispatch) so hooks also hear about denied and failed calls.
         boolean establishedContext = false;
-        boolean pushedResource = false;
         try {
             if (SecurityContext.getPrincipalContext().isEmpty()) {
                 // No principal means the SecurityFilter did not run for this call, so any request
@@ -88,37 +93,13 @@ public class AgentExecuteHandler {
                 establishedContext = true;
                 SecurityContext.setPrincipalContext(securityFilter.buildPrincipalContextForCurrentIdentity(null));
             }
-            String action = TOOL_ACTIONS.get(tool);
-            if (action != null) {
-                PrincipalContext principal = SecurityContext.getPrincipalContext().orElseThrow();
-                ResourceContext gatewayResource = new ResourceContext.Builder()
-                        .withArea("integration")
-                        .withFunctionalDomain("query")
-                        .withAction(action)
-                        .build();
-                if (!securityFilter.isAllowed(principal, gatewayResource)) {
-                    return Response.status(Response.Status.FORBIDDEN)
-                            .entity(Map.of("error", "AccessDenied", "message", String.format(
-                                    "Access denied: user=%s, area=integration, domain=query, action=%s",
-                                    principal.getUserId(), action)))
-                            .build();
-                }
-                // Run the tool as the gateway resource, as the REST endpoint does, so repository
-                // calls it makes directly (import sessions) get that resource's rule filters.
-                SecurityContext.pushResourceContext(gatewayResource);
-                pushedResource = true;
-            }
-            return runWithHooks(tool, arguments);
+            ToolSpec spec = TOOLS.get(tool);
+            AgentToolCall call = new AgentToolCall(tool, spec != null ? spec.access() : ToolAccess.UNKNOWN,
+                    SecurityContext.getPrincipalContext().orElse(null), args);
+            return toolHooks.run(call, () -> authorizeAndDispatch(tool, spec, args));
         } catch (WebApplicationException e) {
-            int status = e.getResponse() != null ? e.getResponse().getStatus() : 500;
-            return Response.status(status)
-                    .entity(Map.of("error", status == 403 ? "AccessDenied" : "RequestFailed",
-                            "message", String.valueOf(e.getMessage())))
-                    .build();
+            return failure(e);
         } finally {
-            if (pushedResource) {
-                SecurityContext.popResourceContext();
-            }
             if (establishedContext) {
                 // No response filter runs for MCP calls, so clear what the REST filter would clear.
                 SecurityContext.clear();
@@ -127,23 +108,45 @@ public class AgentExecuteHandler {
         }
     }
 
-    /** Runs the tool between the registered hooks. With no hooks this is just the tool call. */
-    private Response runWithHooks(String tool, Map<String, Object> arguments) {
-        AgentToolCall call = new AgentToolCall(tool, ToolAccess.of(tool),
-                SecurityContext.getPrincipalContext().orElse(null), arguments);
-        for (AgentToolHook hook : hooks) {
-            Optional<String> refusal = hook.before(call);
-            if (refusal.isPresent()) {
-                return Response.status(Response.Status.FORBIDDEN)
-                        .entity(Map.of("error", "NotAllowedForAgent", "message", refusal.get()))
+    /** Checks the caller's permission for the tool, then runs it. Gateway errors become responses. */
+    private Response authorizeAndDispatch(String tool, ToolSpec spec, Map<String, Object> arguments) {
+        boolean pushedResource = false;
+        try {
+            if (spec != null) {
+                PrincipalContext principal = SecurityContext.getPrincipalContext().orElseThrow();
+                ResourceContext gatewayResource = new ResourceContext.Builder()
+                        .withArea("integration")
+                        .withFunctionalDomain("query")
+                        .withAction(spec.action())
                         .build();
+                if (!securityFilter.isAllowed(principal, gatewayResource)) {
+                    return Response.status(Response.Status.FORBIDDEN)
+                            .entity(Map.of("error", "AccessDenied", "message", String.format(
+                                    "Access denied: user=%s, area=integration, domain=query, action=%s",
+                                    principal.getUserId(), spec.action())))
+                            .build();
+                }
+                // Run the tool as the gateway resource, as the REST endpoint does, so repository
+                // calls it makes directly (import sessions) get that resource's rule filters.
+                SecurityContext.pushResourceContext(gatewayResource);
+                pushedResource = true;
+            }
+            return dispatch(tool, arguments);
+        } catch (WebApplicationException e) {
+            return failure(e);
+        } finally {
+            if (pushedResource) {
+                SecurityContext.popResourceContext();
             }
         }
-        Response response = dispatch(tool, arguments);
-        for (AgentToolHook hook : hooks) {
-            hook.after(call, response);
-        }
-        return response;
+    }
+
+    private static Response failure(WebApplicationException e) {
+        int status = e.getResponse() != null ? e.getResponse().getStatus() : 500;
+        return Response.status(status)
+                .entity(Map.of("error", status == 403 ? "AccessDenied" : "RequestFailed",
+                        "message", String.valueOf(e.getMessage())))
+                .build();
     }
 
     private Response dispatch(String tool, Map<String, Object> arguments) {
@@ -199,12 +202,7 @@ public class AgentExecuteHandler {
             }
             default -> Response.status(Response.Status.BAD_REQUEST)
                     .entity(Map.of("error", "UnknownTool", "message", "Unknown tool: " + tool,
-                            "availableTools", new String[]{
-                                    "query_rootTypes", "query_plan", "query_find", "query_count",
-                                    "query_save", "query_delete", "query_deleteMany",
-                                    "query_import_analyze", "query_import_rows", "query_import_commit",
-                                    "query_import_cancel", "query_export"
-                            }))
+                            "availableTools", TOOLS.keySet().stream().sorted().toList()))
                     .build();
         };
     }

@@ -6,7 +6,7 @@ import java.util.Optional;
 
 /**
  * Runs around every agent tool call. Implement it as a CDI bean to add a rule or a record;
- * with no beans, calls behave as before.
+ * with no beans, calls behave as before. AgentToolHooks describes exactly when each method runs.
  */
 public interface AgentToolHook {
 
@@ -15,7 +15,12 @@ public interface AgentToolHook {
         return Optional.empty();
     }
 
-    /** After the tool ran, with its response. Not called for refused calls. */
+    /** After the call, with its final response: allowed, refused, denied or failed. */
     default void after(AgentToolCall call, Response response) {
+    }
+
+    /** Lower runs first. after() runs in the reverse order. */
+    default int order() {
+        return 0;
     }
 }
