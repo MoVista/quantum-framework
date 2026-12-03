@@ -40,6 +40,9 @@ public class AgentExecuteHandler {
     @Inject
     AgentToolHooks toolHooks;
 
+    @Inject
+    OntologyToolService ontologyTools;
+
     /**
      * A tool's permission action (the gateway action the REST endpoint for that tool is authorized
      * under) and what it does to data.
@@ -60,7 +63,9 @@ public class AgentExecuteHandler {
             Map.entry("query_import_rows", new ToolSpec("importRows", ToolAccess.BULK)),
             Map.entry("query_import_commit", new ToolSpec("importCommit", ToolAccess.BULK)),
             Map.entry("query_import_cancel", new ToolSpec("importCancel", ToolAccess.BULK)),
-            Map.entry("query_export", new ToolSpec("export", ToolAccess.BULK)));
+            Map.entry("query_export", new ToolSpec("export", ToolAccess.BULK)),
+            Map.entry("query_relationships", new ToolSpec("relationships", ToolAccess.READ)),
+            Map.entry("query_predicates", new ToolSpec("predicates", ToolAccess.READ)));
 
     /**
      * Executes a gateway tool by name.
@@ -200,6 +205,8 @@ public class AgentExecuteHandler {
                 QueryGatewayResource.ExportRequest req = objectMapper.convertValue(arguments, QueryGatewayResource.ExportRequest.class);
                 yield queryGatewayResource.export(req);
             }
+            case "query_relationships" -> ontologyTools.relationships(arguments);
+            case "query_predicates" -> ontologyTools.predicates(arguments);
             default -> Response.status(Response.Status.BAD_REQUEST)
                     .entity(Map.of("error", "UnknownTool", "message", "Unknown tool: " + tool,
                             "availableTools", TOOLS.keySet().stream().sorted().toList()))
