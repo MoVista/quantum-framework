@@ -46,7 +46,14 @@ public class AgentToolsProvider {
             tool("query_import_commit", "Commit an import session",
                     List.of(param("sessionId", "string", "Import session ID"), param("realm", "string", "Optional realm"))),
             tool("query_import_cancel", "Cancel an import session",
-                    List.of(param("sessionId", "string", "Import session ID"), param("realm", "string", "Optional realm")))
+                    List.of(param("sessionId", "string", "Import session ID"), param("realm", "string", "Optional realm"))),
+            tool("query_relationships", "Find an entity's relationships in the ontology",
+                    List.of(param("entityId", "string", "Entity ID or refName"),
+                            param("direction", "string", "out, in or both (default both)"),
+                            param("predicate", "string", "Optional relationship type"))),
+            tool("query_predicates", "List relationship types defined in the ontology",
+                    List.of(param("domainFilter", "string", "Optional source entity type"),
+                            param("rangeFilter", "string", "Optional target entity type")))
     );
 
     @Inject
